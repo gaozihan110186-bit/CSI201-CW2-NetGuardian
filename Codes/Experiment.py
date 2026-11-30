@@ -11,6 +11,7 @@ import statistics
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -46,7 +47,7 @@ def wait_until(predicate, timeout, reason):
 
 def load_json(path):
     path = Path(path)
-    return json.loads(path.read_text()) if path.exists() else None
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
 
 def stop_process(process):
@@ -58,6 +59,21 @@ def stop_process(process):
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait(timeout=3)
+
+
+def command_output(result, folder, label, *, strict=False):
+    """Preserve undecodable command bytes; never repair structured evidence."""
+    raw = result.stdout
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raw_path = folder / (label + "_" + uuid.uuid4().hex + ".bin")
+        raw_path.write_bytes(raw)
+        if strict:
+            # OVS flow and protocol evidence must remain trustworthy.
+            raise RuntimeError(f"Invalid UTF-8 in {label}; raw output: {raw_path.name}") from exc
+        return raw.decode("utf-8", errors="backslashreplace") + (
+            f"\n[Non-UTF-8 command output saved to {raw_path.name}]\n")
 
 
 class Session:
@@ -77,17 +93,27 @@ class Session:
         self.handles.append(handle)
         return handle
 
+    def startup_stage(self, stage):
+        with (self.folder / "startup.log").open("a", encoding="utf-8") as handle:
+            handle.write(timestamp()["iso"] + " " + stage + "\n")
+
     def start(self):
+        self.startup_stage("Checking controller port")
         # Make sure the controller port is free.
         try:
             with socket.create_connection((CONTROLLER_IP, CONTROLLER_PORT), timeout=0.3):
                 raise RuntimeError("Controller port already in use; stop the earlier session first")
         except (ConnectionRefusedError, socket.timeout):
             pass
-        bridges = subprocess.run(["ovs-vsctl", "list-br"], text=True, stdout=subprocess.PIPE,
+        self.startup_stage("Inspecting existing OVS bridges")
+        bridges = subprocess.run(["ovs-vsctl", "list-br"], stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, timeout=3)
+        bridge_output = command_output(bridges, self.folder, "startup_ovs_bridges")
+        (self.folder / "startup_ovs_bridges.txt").write_text(bridge_output, encoding="utf-8")
         require(bridges.returncode == 0, "Cannot inspect OVS bridges before startup")
-        require(not set(bridges.stdout.split()) & {"s1", "s2", "s3"},
+        # Bridge names being checked are ASCII. Inspect original bytes, not a
+        # lossy decoding, so unrelated non-UTF-8 names cannot abort startup.
+        require(not set(bridges.stdout.split()) & {b"s1", b"s2", b"s3"},
                 "Existing s1/s2/s3 bridges must be stopped by their owner before this run")
         env = os.environ.copy()
         env.update(self.settings["environment"])
@@ -95,6 +121,7 @@ class Session:
 
         existing_pythonpath = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = str(PROJECT_DIR) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+        self.startup_stage("Starting Ryu controller")
         self.ryu = subprocess.Popen(
             ["ryu-manager", "--ofp-listen-host", CONTROLLER_IP, "--ofp-tcp-listen-port",
              str(CONTROLLER_PORT), "monitoring", "controller"],
@@ -108,9 +135,13 @@ class Session:
             except OSError:
                 return False
 
+        self.startup_stage("Waiting for Ryu listener")
         wait_until(listening, 20, "Ryu listener did not become ready")
+        self.startup_stage("Creating Mininet network")
         self.net = create_network()
+        self.startup_stage("Starting h7 TCP echo service")
         self.start_host("h7", ["--server", "--listen-port", str(TCP_SERVER_PORT)], "tcp_server")
+        self.startup_stage("Checking baseline host connectivity")
         wait_until(lambda: self.probe("h1", "h7")["ok"], 8, "h7 echo service unavailable from h1")
         require(self.probe("h8", "h7")["ok"], "h8 TCP baseline unavailable")
         require(self.probe("h6", "h1", expect_service=False)["ok"], "h6 unrelated IPv4 baseline failed")
@@ -119,8 +150,11 @@ class Session:
             # The first sample sets the baseline; later samples provide byte deltas.
             return len(rounds) >= 2 and rounds[-1]["traffic_valid"] == "1"
 
+        self.startup_stage("Waiting for valid monitoring rounds")
         wait_until(monitoring_ready, 10, "All-switch monitoring/port deltas not ready")
+        self.startup_stage("Capturing startup switch evidence")
         self.capture_switches("startup_switches.txt")
+        self.startup_stage("Startup complete")
 
     def start_host(self, host_name, arguments, label):
         self.sequence += 1
@@ -171,12 +205,15 @@ class Session:
                 if row["run_id"] == self.settings["run_id"] and row["complete"] == "1"]
 
     def ovs(self, arguments, label):
-        result = subprocess.run(arguments, text=True, stdout=subprocess.PIPE,
+        result = subprocess.run(arguments, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=3)
         with (self.folder / label).open("a", encoding="utf-8") as handle:
-            handle.write(" ".join(arguments) + "\n" + result.stdout + "\n")
-        require(result.returncode == 0, "OVS evidence command failed: " + result.stdout)
-        return result.stdout
+            handle.write(" ".join(arguments) + "\n")
+            output = command_output(result, self.folder, "ovs_evidence",
+                                    strict=result.returncode == 0)
+            handle.write(output + "\n")
+        require(result.returncode == 0, "OVS evidence command failed: " + output)
+        return output
 
     def capture_switches(self, label):
         for switch in ("s1", "s2", "s3"):
@@ -419,6 +456,8 @@ def execute_session(folder, settings, demonstration=False):
     except Exception as exc:
         record["valid"] = False
         record["reason"] = type(exc).__name__ + ": " + str(exc)
+        (folder / "exception_traceback.log").write_text(traceback.format_exc(),
+                                                       encoding="utf-8", errors="backslashreplace")
     except BaseException as exc:
         record["valid"] = False
         record["reason"] = "Interrupted: " + type(exc).__name__
@@ -473,8 +512,8 @@ def generate_session_plots(folder):
         result = subprocess.run([sys.executable, str(PROJECT_DIR / "monitoring.py"), "--plot",
                                  "--input-dir", str(folder)],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, timeout=20)
-        output = result.stdout
+                                timeout=20)
+        output = command_output(result, folder, "plot_output")
         if result.returncode != 0:
             error = f"plotting process exited with code {result.returncode}"
         else:
