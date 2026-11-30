@@ -10,7 +10,7 @@ NetGuardian is a Python-based software-defined networking (SDN) platform built w
 - **Task 2 — Forwarding and policy enforcement:** per-switch MAC learning, dynamic forwarding rules and guest access restrictions.
 - **Task 3 — Traffic generation and monitoring:** configurable ICMP and TCP workloads, periodic flow and port statistics, CSV logs and two SVG monitoring plots.
 - **Task 4 — Intrusion detection and mitigation:** TCP five-tuple identification, configurable new-flow-rate detection, temporary DROP rules and automatic recovery.
-- **Task 5 — Integration and evaluation:** one integrated functional test followed by five independent performance trials, with validation checks and statistical summaries.
+- **Task 5 — Integration and evaluation:** one integrated functional test followed by five independent performance trials, with validation checks, startup diagnostics, exception tracebacks and statistical summaries.
 
 ## Repository structure
 
@@ -20,10 +20,12 @@ Codes/
 ├── controller.py           # MAC learning, access control, IDS and mitigation
 ├── traffic_generator.py    # ICMP/TCP workloads, TCP probes and echo server
 ├── monitoring.py           # OpenFlow statistics, CSV recording and SVG plots
-├── Experiment.py           # Integrated demonstration and performance evaluation
+├── Experiment.py           # Integration, performance evaluation and startup diagnostics
 ├── config.py               # Shared addresses, priorities and experiment settings
 ├── common.py               # CSV, JSON, timestamp and validation utilities
 └── netguardian_events.py    # Shared Ryu flow-statistics event
+Test_Evidence/              # Archived experimental screenshots, grouped by task
+Report/                     # Coursework report materials
 README.md
 ```
 
@@ -70,7 +72,7 @@ sudo python3 Experiment.py
 
 Do not start a separate controller or Mininet session before running this command. The experiment runner starts Ryu, Mininet and the TCP echo service itself, and checks for an occupied controller port or existing `s1`, `s2` and `s3` bridges before deployment.
 
-The runner performs one integrated functional test, then five independently initialized performance trials. It checks authorized access, guest restrictions, low-rate and high-rate traffic, statistics collection, mitigation, legitimate access during mitigation and recovery as applicable to each session. It also checks monitoring validity and cleans up resources between sessions.
+The runner performs one integrated functional test, then five independently initialized performance trials. It checks authorized access, guest restrictions, low-rate and high-rate traffic, statistics collection, mitigation, legitimate access during mitigation and recovery as applicable to each session. It also checks monitoring validity and cleans up resources between sessions. A non-blocking file lock at `/tmp/netguardian-coursework.lock` prevents concurrent automated runners.
 
 To explicitly select the default experiment settings:
 
@@ -79,7 +81,7 @@ sudo python3 Experiment.py --runs 5 --threshold 10 --window 2 \
   --mitigation 10 --monitor-interval 1 --high-rate 30 --high-duration 6
 ```
 
-Exactly five performance trials are required. A failed trial or missing plot prevents the complete evaluation from being marked successful. The runner prints the evidence directory when it finishes.
+Exactly five performance trials are required. A failed trial or missing plot prevents the complete evaluation from being marked successful. The runner prints the evidence directory when it finishes. Startup stages are timestamped in `startup.log`; if an ordinary session exception occurs, the full Python traceback is recorded in `exception_traceback.log` alongside the failure reason in `result.json`. A failed functional demonstration prevents the five performance trials from starting, and a cleanup failure stops further trials.
 
 ## Manual operation
 
@@ -175,7 +177,12 @@ Each automated evaluation creates a unique directory under `Codes/results/experi
 | `active_flows_over_time.svg` | Total active non-table-miss entries across the switches |
 | `traffic_volume_over_time.svg` | Aggregate switch-port RX and TX byte increments |
 | `ryu.log`, workload logs and JSON files | Controller, traffic, verification and cleanup evidence |
-| `result.json` | Session validity, measurements and failure reason (if any) |
+| `startup.log` | Timestamped startup stages, from controller-port checks through completed startup |
+| `startup_ovs_bridges.txt` | Recorded output of the initial OVS bridge inspection |
+| `exception_traceback.log` | Full Python traceback when an ordinary session exception is caught |
+| `startup_ovs_bridges_*.bin`, `ovs_evidence_*.bin`, `plot_output_*.bin` | Original command output bytes saved only when UTF-8 decoding fails |
+| `plot_generation.log` | Plotting command output and any plotting failure diagnostics |
+| `result.json` | Session validity, measurements, cleanup status and failure reason (if any) |
 | `performance_metrics.csv` | Four performance metrics for each quantitative trial |
 | `performance_summary.csv` / `.json` | Mean, sample standard deviation and evaluation status |
 
@@ -188,7 +195,22 @@ Performance metrics:
 - **Intrusion detection time (ms):** elapsed time from the first high-rate TCP connection attempt to detection.
 - **Mitigation response time (ms):** elapsed time from detection to verified DROP-rule installation.
 
-Check `performance_summary.json` for `assessment_complete: true` and five valid trials before treating the evaluation as complete. Preserve failure logs for diagnosis. Experimental values depend on the VM and run; use the actual generated evidence rather than assumed results.
+Check `performance_summary.json` for `assessment_complete: true`, `plots_complete: true` and `valid_runs: 5` before treating the evaluation as complete. Preserve failure logs for diagnosis. Experimental values depend on the VM and run; use the actual generated evidence rather than assumed results.
+
+The runner stores intrusion detection time in milliseconds (`intrusion_detection_time_ms`); divide by 1,000 when reporting it in seconds. RTT and mitigation response time are also stored in milliseconds.
+
+## Startup diagnostics and troubleshooting
+
+The experiment runner includes targeted handling for non-UTF-8 external command output. During the initial OVS bridge inspection, bridge names are checked against the original bytes, and undecodable output is preserved in a `.bin` file with an escaped text representation in the startup log output file. Plotting command output is handled similarly. Successful OVS flow/protocol evidence commands are decoded strictly: undecodable evidence is preserved, but the session fails rather than accepting unreliable rule or protocol evidence. JSON and CSV evidence is still read using strict UTF-8 decoding; malformed data is not silently repaired.
+
+If a session fails:
+
+1. Locate its `functional_<id>/` or `run_<number>_<id>/` directory within the reported evidence directory.
+2. Inspect `startup.log` for the last recorded startup stage and `exception_traceback.log` for the exception and source location, if present.
+3. Check `result.json`, `ryu.log`, `cleanup.json` and any saved `.bin` command output. Inspect `plot_generation.log` if a plot could not be produced.
+4. Resolve the underlying problem and verify that the previous controller and Mininet session have stopped before rerunning the integrated experiment.
+
+These diagnostics improve fault localization and handling of external command output. They do not guarantee that decoding exceptions inside Mininet or other dependencies cannot occur. Failed runs remain invalid; the runner does not silently retry or substitute measurements to obtain five successful trials. Retain the original failed evidence separately from any subsequent complete evaluation.
 
 ## Scope and limitations
 
