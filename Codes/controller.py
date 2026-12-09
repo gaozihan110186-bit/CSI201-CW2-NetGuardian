@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lab-style learning switch, scoped IPv4 policy, five-tuple IDS and finite DROP."""
+"""MAC learning, IPv4 access control, TCP flow detection and temporary blocking."""
 import time
 import uuid
 from collections import defaultdict
@@ -148,24 +148,30 @@ class PolicyLearningSwitch(app_manager.RyuApp):
                 if self.mitigation:
                     self._fail_mitigation("source-edge switch disconnected")
 
-    def _record_tcp_flow_candidate(self, src_ip, dst_ip, header):
-        if src_ip != SECURITY_TEST_HOST_IP or dst_ip != PROTECTED_SERVER_IP:
-            return
-        if not header.bits & tcp.TCP_SYN or header.bits & tcp.TCP_ACK:
-            return
-        five_tuple = (src_ip, dst_ip, header.src_port, header.dst_port, 6)
+    def _tcp_flow_candidate(self, datapath, match, header):
+        key = (datapath, frozenset(match.items()))
+        seen = time.monotonic()
+        candidate = self.candidates.get(key)
+        if candidate is not None and seen > candidate["deadline"]:
+            self.windows[candidate["window"]]["unconfirmed"] += 1
+            self.candidates.pop(key)
+            candidate = None
+        if candidate is not None or not header.bits & tcp.TCP_SYN or header.bits & tcp.TCP_ACK:
+            return candidate
+        five_tuple = (SECURITY_TEST_HOST_IP, PROTECTED_SERVER_IP,
+                      header.src_port, header.dst_port, 6)
         identity = (five_tuple, header.seq)
         if identity in self.seen_syns:
-            return
+            return None
         self.seen_syns.add(identity)
         # Use the first SYN timestamp to select the detection window.
-
-        seen = time.monotonic()
         window = max(0, int((seen - self.origin) / DETECTION_WINDOW_SECONDS))
         end = self.origin + (window + 1) * DETECTION_WINDOW_SECONDS
         self.windows[window]
-        self.candidates[identity] = {"flow": five_tuple, "window": window,
-                                     "seen": seen, "deadline": end + CONFIRMATION_GRACE_SECONDS}
+        candidate = {"flow": five_tuple, "window": window, "seen": seen,
+                     "deadline": end + CONFIRMATION_GRACE_SECONDS, "cookie": None}
+        self.candidates[key] = candidate
+        return candidate
 
     @set_ev_cls(EventFlowSnapshot)
     def flow_stats_for_ids_handler(self, ev):
@@ -179,20 +185,18 @@ class PolicyLearningSwitch(app_manager.RyuApp):
                 "IDS snapshot received switch=%s poll=%s entries=%s pending_candidates=%s",
                 ev.dpid, ev.poll_id, len(ev.stats), len(self.candidates),
             )
-        active = set()
-        for item in ev.stats:
-            match = item.match
-            if item.priority == FORWARD_PRIORITY and match.get("ip_proto") == 6:
-                five_tuple = (match.get("ipv4_src"), match.get("ipv4_dst"),
-                              match.get("tcp_src"), match.get("tcp_dst"), 6)
-                if None not in five_tuple:
-                    active.add(five_tuple)
-        for identity, candidate in list(self.candidates.items()):
-            if (candidate["flow"] not in active or ev.observed_at < candidate["seen"]
+        active = {(item.cookie, frozenset(item.match.items())) for item in ev.stats
+                  if item.table_id == 0 and item.priority == FORWARD_PRIORITY
+                  and item.match.get("ip_proto") == 6 and item.cookie}
+        for key, candidate in list(self.candidates.items()):
+            datapath, match = key
+            if (datapath is not ev.datapath or candidate["cookie"] is None
+                    or ev.requested_at < candidate["sent"]
+                    or (candidate["cookie"], match) not in active
                     or ev.observed_at > candidate["deadline"]
                     or time.monotonic() > candidate["deadline"]):
                 continue
-            self.candidates.pop(identity)
+            self.candidates.pop(key)
             window = self.windows[candidate["window"]]
             window["flows"].add(candidate["flow"])
             window["confirmed"] = len(window["flows"])
@@ -331,7 +335,8 @@ class PolicyLearningSwitch(app_manager.RyuApp):
         expected = {"eth_type": ether_types.ETH_TYPE_IP, "ipv4_src": SECURITY_TEST_HOST_IP,
                     "ipv4_dst": PROTECTED_SERVER_IP, "ip_proto": 6}
         valid = [item for item in state["parts"]
-                 if item.cookie == state["cookie"] and item.priority == MITIGATION_DROP_PRIORITY
+                 if item.table_id == 0 and item.cookie == state["cookie"]
+                 and item.priority == MITIGATION_DROP_PRIORITY
                  and dict(item.match.items()) == expected and not item.instructions
                  and item.hard_timeout == MITIGATION_SECONDS and item.idle_timeout == 0]
         if len(valid) != 1 or time.monotonic() > state["deadline"]:
@@ -343,7 +348,8 @@ class PolicyLearningSwitch(app_manager.RyuApp):
 
     @set_ev_cls(ofp_event.EventOFPFlowRemoved, MAIN_DISPATCHER)
     def flow_removed_handler(self, ev):
-        if self.mitigation and ev.msg.cookie == self.mitigation["cookie"]:
+        if (self.mitigation and ev.msg.datapath is self.mitigation.get("datapath")
+                and ev.msg.cookie == self.mitigation["cookie"]):
             self._security_event("MITIGATION_EXPIRED", "switch FlowRemoved received")
             self.mitigation = None
 
@@ -409,11 +415,6 @@ class PolicyLearningSwitch(app_manager.RyuApp):
                     and ip_pkt.dst == PROTECTED_SERVER_IP and self._mitigation_active()):
                 return
 
-            # Track SYN candidates for confirmation by flow statistics.
-
-            if tcp_pkt is not None:
-                self._record_tcp_flow_candidate(ip_pkt.src, ip_pkt.dst, tcp_pkt)
-
         if dst_mac in self.mac_to_port[dpid]:
             out_port = self.mac_to_port[dpid][dst_mac]
             if out_port == in_port:
@@ -423,15 +424,26 @@ class PolicyLearningSwitch(app_manager.RyuApp):
 
         actions = [parser.OFPActionOutput(out_port)]
 
-        if out_port != ofproto.OFPP_FLOOD:
-            match = self._build_forward_match(
-                parser, in_port, eth, ip_pkt, tcp_pkt, udp_pkt
-            )
+        # Track the initial SYN even if the destination MAC is still unknown.
+        track = (tcp_pkt is not None and ip_pkt is not None
+                 and ip_pkt.src == SECURITY_TEST_HOST_IP and ip_pkt.dst == PROTECTED_SERVER_IP
+                 and dpid == HOSTS["h8"]["dpid"] and self.datapaths.get(dpid) is datapath
+                 and msg.table_id == 0 and msg.cookie == 0)
+        candidate = None
+        if track or out_port != ofproto.OFPP_FLOOD:
+            match = self._build_forward_match(parser, in_port, eth, ip_pkt, tcp_pkt, udp_pkt)
+            if track:
+                candidate = self._tcp_flow_candidate(datapath, match, tcp_pkt)
+
+        # Keep a queued rule's cookie until statistics can confirm it.
+        if out_port != ofproto.OFPP_FLOOD and (candidate is None or candidate["cookie"] is None):
+            cookie = 0 if candidate is None else uuid.uuid4().int & ((1 << 64) - 1)
             message = self.add_flow(
                 datapath, FORWARD_PRIORITY, match, actions,
-                idle_timeout=FORWARD_IDLE_TIMEOUT, hard_timeout=0,
+                idle_timeout=FORWARD_IDLE_TIMEOUT, hard_timeout=0, cookie=cookie,
             )
-            datapath.send_msg(message)
+            if datapath.send_msg(message) and candidate is not None:
+                candidate.update(cookie=cookie, sent=time.monotonic())
             self.logger.debug(
                 "FORWARD: switch=%s %s -> %s out_port=%s idle_timeout=%s",
                 dpid,
