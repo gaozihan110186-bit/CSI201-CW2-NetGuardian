@@ -112,14 +112,18 @@ if __name__ != "__main__":
                 for kind, message in requests:
                     datapath.set_xid(message)
                     key = (dpid, message.xid)
-                    self.current["pending"][key] = {"kind": kind, "parts": [], "datapath": datapath}
+                    self.current["pending"][key] = {"kind": kind, "parts": [], "datapath": datapath,
+                                                    "requested_at": time.monotonic()}
                     if not datapath.send_msg(message):
                         self.current["reason"] = "statistics send failed"
             # An absent switch leaves the round incomplete.
 
         @set_ev_cls(ofp_event.EventOFPErrorMsg, MAIN_DISPATCHER)
         def error_handler(self, ev):
-            if self.current and (ev.msg.datapath.id, ev.msg.xid) in self.current["pending"]:
+            if self.current is None:
+                return
+            pending = self.current["pending"].get((ev.msg.datapath.id, ev.msg.xid))
+            if pending is not None and pending["datapath"] is ev.msg.datapath:
                 self.current["reason"] = "statistics request rejected"
 
         @set_ev_cls(ofp_event.EventOFPFlowStatsReply, MAIN_DISPATCHER)
@@ -147,8 +151,24 @@ if __name__ != "__main__":
             dpid = msg.datapath.id
             stats = pending["parts"]
             if kind == "flow":
+                # A rule is identified by its table, priority and match fields.
+                unique = {}
+                for item in stats:
+                    if item.priority == 0:
+                        continue
+                    identity = (item.table_id, item.priority, frozenset(item.match.items()))
+                    previous = unique.get(identity)
+                    if previous is not None:
+                        if (previous.cookie, previous.packet_count, previous.byte_count) != (
+                                item.cookie, item.packet_count, item.byte_count):
+                            current["reason"] = "inconsistent duplicate flow statistics"
+                        continue
+                    unique[identity] = item
+                stats = list(unique.values())
                 current["flows"][dpid] = self._record_flows(dpid, stats, now)
-                self.send_event_to_observers(EventFlowSnapshot(current["id"], msg.datapath, stats, now))
+                if not current["reason"]:
+                    self.send_event_to_observers(EventFlowSnapshot(
+                        current["id"], msg.datapath, stats, pending["requested_at"], now))
                 if dpid == 3 and (current["id"] == 1 or current["id"] % 5 == 0):
                     self.logger.info("IDS snapshot published switch=%s poll=%s entries=%s",
                                      dpid, current["id"], len(stats))
@@ -370,7 +390,6 @@ def generate_graphs(input_dir):
         _write_svg_line_chart(str(folder / name), title, "Elapsed monotonic seconds", label, x_values, y_values)
     print("Graphs written from measured rounds; interval setting", settings["monitor_interval"])
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plot", action="store_true")
@@ -380,7 +399,6 @@ def main():
         generate_graphs(args.input_dir)
     else:
         parser.print_help()
-
 
 if __name__ == "__main__":
     main()
