@@ -23,7 +23,7 @@ PROTECTED_SERVER_IP = HOSTS["h7"]["ip"]
 GUEST_HOST_IP = HOSTS["h6"]["ip"]
 SECURITY_TEST_HOST_IP = HOSTS["h8"]["ip"]
 
-# Learned forwarding rules expire after 5 idle seconds (Task 2).
+# Learned forwarding rules expire after 5 idle seconds.
 FORWARD_IDLE_TIMEOUT = 5
 TABLE_MISS_PRIORITY = 0
 FORWARD_PRIORITY = 10
