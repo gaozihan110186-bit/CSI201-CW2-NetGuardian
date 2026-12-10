@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NetGuardian Mininet topology (Task 1)."""
+"""Mininet topology and network startup for NetGuardian."""
 from mininet.net import Mininet
 from mininet.topo import Topo
 from mininet.cli import CLI
@@ -10,7 +10,7 @@ from config import CONTROLLER_IP, CONTROLLER_PORT, HOSTS, SWITCHES
 
 
 class NetGuardianTopo(Topo):
-    """Exact three-switch/eight-host topology from Coursework II Figure 1."""
+    """Three switches connected in a line with eight attached hosts."""
 
     def build(self):
         hosts = {}
